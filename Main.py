@@ -115,7 +115,23 @@ class Meta(Base):
     value = Column(String)
 
 
+# 🆕 מטלות קבועות (הפסקה, אוכל...) – נשמרות במסד הנתונים וניתנות לעריכה
+class FixedTask(Base):
+    __tablename__ = "fixed_tasks"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    minutes = Column(Integer, nullable=False, default=15)
+    icon = Column(String, nullable=False, default="📌")
+    position = Column(Integer, nullable=False, default=0)
+
+    def to_dict(self):
+        return {"id": self.id, "name": self.name, "minutes": self.minutes,
+                "icon": self.icon or "📌", "position": self.position}
+
+
 Base.metadata.create_all(engine)
+
+DEFAULT_FIXED = [("הפסקה", 15, "☕"), ("התארגנות", 15, "🧹"), ("אוכל", 35, "🍽️")]
 
 
 def get_meta(s, key):
@@ -696,6 +712,72 @@ def delete_task(tid):
             o.position -= 1
 
     return jsonify({"ok": True})
+
+# ====================================================
+# 🆕 מטלות קבועות – הוספה / עריכה / מחיקה
+# ====================================================
+def _seed_fixed(s):
+    """בפעם הראשונה – יוצר את שלוש המטלות שהיו קבועות בקוד"""
+    if get_meta(s, "fixed_seeded"):
+        return
+    if s.query(FixedTask).count() == 0:
+        for i, (n, m, ic) in enumerate(DEFAULT_FIXED):
+            s.add(FixedTask(name=n, minutes=m, icon=ic, position=i))
+    set_meta(s, "fixed_seeded", "1")
+
+
+def _parse_fixed(data):
+    name = (data.get("name") or "").strip()
+    try:
+        minutes = max(1, int(float(data.get("minutes", 0))))
+    except Exception:
+        minutes = 0
+    icon = (data.get("icon") or "").strip()[:4] or "📌"
+    return name, minutes, icon
+
+
+@app.route("/fixed")
+def fixed_list():
+    with session_scope() as s:
+        _seed_fixed(s)
+        items = s.query(FixedTask).order_by(FixedTask.position.asc(), FixedTask.id.asc()).all()
+        return jsonify({"ok": True, "items": [f.to_dict() for f in items]})
+
+
+@app.route("/fixed/add", methods=["POST"])
+def fixed_add():
+    name, minutes, icon = _parse_fixed(request.json or {})
+    if not name or not minutes:
+        return jsonify({"ok": False, "error": "צריך שם וזמן"}), 400
+    with session_scope() as s:
+        _seed_fixed(s)
+        last = s.query(FixedTask).order_by(FixedTask.position.desc()).first()
+        s.add(FixedTask(name=name, minutes=minutes, icon=icon,
+                        position=(last.position + 1) if last else 0))
+    return jsonify({"ok": True})
+
+
+@app.route("/fixed/update/<int:fid>", methods=["POST"])
+def fixed_update(fid):
+    name, minutes, icon = _parse_fixed(request.json or {})
+    if not name or not minutes:
+        return jsonify({"ok": False, "error": "צריך שם וזמן"}), 400
+    with session_scope() as s:
+        f = s.get(FixedTask, fid)
+        if not f:
+            return jsonify({"ok": False, "error": "not found"}), 404
+        f.name, f.minutes, f.icon = name, minutes, icon
+    return jsonify({"ok": True})
+
+
+@app.route("/fixed/delete/<int:fid>", methods=["POST"])
+def fixed_delete(fid):
+    with session_scope() as s:
+        f = s.get(FixedTask, fid)
+        if f:
+            s.delete(f)
+    return jsonify({"ok": True})
+
 
 # ====================================================
 # 🆕 סנכרון חריגה ל־Google Sheets – פעם בשעה
