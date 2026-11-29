@@ -532,6 +532,7 @@ def update_task(tid):
             ssec = int(data.get("seconds", 0))
             dur = max(0, h * 3600 + m * 60 + ssec)
             t.duration = dur
+            set_meta(s, f"ext_{t.id}", None)  # זמן חדש שנקבע ידנית = הבסיס החדש
             t.remaining = dur
             t.end_time = None
 
@@ -551,6 +552,8 @@ def extend_task(tid):
             return jsonify({"ok": False, "error": "not found"}), 404
 
         t.duration += extra
+        # 🆕 זוכרים כמה הוארך היום, כדי שהאיפוס ב־04:00 יחזיר לזמן המקורי
+        set_meta(s, f"ext_{t.id}", get_meta_int(s, f"ext_{t.id}") + extra)
         if t.status == "running" and t.end_time:
             t.remaining = t.live_remaining() + extra
             t.end_time = aware(t.end_time) + timedelta(seconds=extra)
@@ -679,6 +682,7 @@ def delete_task(tid):
         if planned and t.status in ACTIVE:
             set_meta_dt(s, "planned_end", planned - timedelta(seconds=t.live_remaining()))
 
+        set_meta(s, f"ext_{t.id}", None)
         old_pos = t.position
         s.delete(t)
 
@@ -753,10 +757,14 @@ def _find_cell(ws, day, hour):
     return row, col
 
 
+NOT_STARTED_TEXT = "טרם התחיל"
+
+
 def write_overrun_to_sheet(slot_start, overrun_seconds):
     """
     כותב את החריגה (בדקות, שלילי = מקדים) לתא של השעה slot_start.
     למשל slot_start=09:00 → השורה '09:00-10:00' בעמודת התאריך של היום.
+    overrun_seconds=None → כותב "טרם התחיל".
     """
     ws = _get_worksheet()
     if ws is None:
@@ -767,7 +775,11 @@ def write_overrun_to_sheet(slot_start, overrun_seconds):
     if not col:
         return False, f"לא נמצא התאריך {slot_start:%d/%m/%Y} בשורה {DATE_ROW}"
     if not row:
-        return False, f"לא נמצאה השעה {slot_start:%H}:00 בעמודה A"
+        # שעה שאין לה שורה בגיליון (למשל לילה) – פשוט מדלגים
+        return True, f"{slot_start:%H}:00 – אין שורה בגיליון, דילגתי"
+    if overrun_seconds is None:
+        ws.update_cell(row, col, NOT_STARTED_TEXT)
+        return True, f"{slot_start:%H}:00 → {NOT_STARTED_TEXT}"
     minutes = round(overrun_seconds / 60)
     ws.update_cell(row, col, minutes)
     return True, f"{slot_start:%H}:00 → {minutes} דק'"
@@ -779,15 +791,17 @@ def _sync_slot(slot_start, force=False):
     with session_scope() as s:
         if not force and get_meta(s, "sheet_last_slot") == slot_key:
             return None
-        ov = current_overrun_seconds(s, now())
-        # הסשן הסתיים עוד לפני שהשעה הזו התחילה → אין מה לרשום
+        started_today = get_meta_dt(s, "planned_end") is not None
+        ov = current_overrun_seconds(s, now()) if started_today else None
+        # הסשן כבר הסתיים לפני שהשעה הזו התחילה → משאירים ריק
         any_active = s.query(Task).filter(Task.status.in_(ACTIVE)).first() is not None
         last_done = get_meta_dt(s, "last_done_at")
-        if not any_active and not get_meta_dt(s, "spare_start") and last_done and last_done < slot_start:
-            ov = None
-        if ov is None:
+        finished_before = (started_today and not any_active and not get_meta_dt(s, "spare_start")
+                           and last_done and last_done < slot_start)
+        if finished_before or (started_today and ov is None):
             set_meta(s, "sheet_last_slot", slot_key)
-            return "אין סשן פעיל – לא נכתב"
+            return "הסשן הסתיים – לא נכתב"
+        # לא לחצת "התחל" היום → ov=None → נרשם "טרם התחיל"
     try:
         ok, msg = write_overrun_to_sheet(slot_start, ov)
     except Exception as e:
@@ -805,6 +819,41 @@ def _sync_slot(slot_start, force=False):
     return msg
 
 
+# ---- 🆕 איפוס יומי ב־04:00 ----
+DAY_START_HOUR = 4
+
+
+def daily_reset(s):
+    """יום חדש: כל המשימות חוזרות ל־pending עם הזמן המלא, היעד נמחק והספייר מתמלא."""
+    spare_stop(s, resume=False)
+    for t in s.query(Task).all():
+        ext = get_meta_int(s, f"ext_{t.id}")
+        if ext:
+            t.duration = max(0, t.duration - ext)  # מבטל את ההארכות של אתמול
+            set_meta(s, f"ext_{t.id}", None)
+        t.status = "pending"
+        t.remaining = t.duration
+        t.end_time = None
+    clear_plan(s)
+    refill_spare(s)
+
+
+def maybe_daily_reset():
+    n = now()
+    if n.hour < DAY_START_HOUR:
+        return
+    today = n.strftime("%Y-%m-%d")
+    with session_scope() as s:
+        last = get_meta(s, "last_daily_reset")
+        if last is None:
+            # הפעלה ראשונה – לא מאפסים באמצע היום, רק מתחילים לספור
+            set_meta(s, "last_daily_reset", today)
+        elif last != today:
+            daily_reset(s)
+            set_meta(s, "last_daily_reset", today)
+            print("[daily reset]", today, flush=True)
+
+
 def _sheet_loop():
     """
     רץ ברקע. בכל פעם שעוברת שעה עגולה (למשל 10:00) – כותב את החריגה
@@ -814,10 +863,11 @@ def _sheet_loop():
         try:
             recompute_chain()
             n = now()
-            # רק ב־15 הדקות הראשונות של השעה (אם השרת היה למטה – לא כותבים ערך ישן)
+            # קודם רושמים את השעה שהסתיימה, ורק אחר כך האיפוס היומי
             if n.minute < 15:
                 slot = (n - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
                 _sync_slot(slot)
+            maybe_daily_reset()
         except Exception:
             traceback.print_exc()
         time.sleep(30)
