@@ -52,6 +52,18 @@
     .fixed-item .row { display:flex; gap:6px; align-items:center; margin-top:6px; }
     .fixed-item input { width:60px; }
     .side .hint { font-size:12px; color:#666; text-align:center; }
+    .fixed-item .head { display:flex; justify-content:space-between; align-items:flex-start; gap:4px; }
+    .icon-btn { background:none; border:none; padding:0 3px; font-size:15px; }
+    .fixed-item .edit-row { display:none; gap:4px; align-items:center; flex-wrap:wrap; margin-top:6px; }
+    .fixed-item.editing .edit-row { display:flex; }
+    .fixed-item.editing .row { display:none; }
+    .fixed-item .edit-row .f-name { width:110px; }
+    .fixed-item .edit-row .f-icon { width:36px; text-align:center; }
+    .fixed-new { border:1px dashed #9fc5ea; border-radius:8px; padding:8px; margin-bottom:8px; background:#f7fbff; }
+    .fixed-new .row { display:flex; gap:4px; align-items:center; flex-wrap:wrap; margin-top:6px; }
+    .fixed-new #fnName { width:120px; }
+    .fixed-new #fnMin { width:55px; }
+    .fixed-new #fnIcon { width:36px; text-align:center; }
     @media (max-width: 900px) {
       .layout { flex-direction:column; }
       .side { width:auto; position:static; }
@@ -103,6 +115,17 @@
 
   <h3>📌 מטלות קבועות</h3>
   <div id="fixedList"></div>
+  <div class="fixed-new">
+    <b>➕ מטלה קבועה חדשה</b>
+    <div class="row">
+      <input id="fnIcon" type="text" placeholder="📌" title="אייקון (לא חובה)">
+      <input id="fnName" type="text" placeholder="שם">
+    </div>
+    <div class="row">
+      <input id="fnMin" type="number" min="1" placeholder="דק'"> דקות
+      <button id="fnAdd">שמור</button>
+    </div>
+  </div>
   <div class="hint">מיקום ריק = בסוף הרשימה</div>
 </aside>
 
@@ -526,37 +549,88 @@ document.querySelectorAll(".preset").forEach(btn=>{
 });
 
 // 🆕 מטלות קבועות – זמן קבוע, רק בוחרים מיקום (ריק = בסוף)
-const FIXED_TASKS = [
-  { name: "הפסקה",    icon: "☕", minutes: 15 },
-  { name: "התארגנות", icon: "🧹", minutes: 15 },
-  { name: "אוכל",     icon: "🍽️", minutes: 35 },
-];
+// הרשימה נשמרת בשרת: אפשר להוסיף, לערוך ולמחוק
+const esc = t => String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;");
 
-(function renderFixed(){
+async function loadFixed(){
+  const r = await api("/fixed");
+  if (!r || !r.ok) return;
   const box = $("#fixedList");
-  FIXED_TASKS.forEach((f, i)=>{
+  box.innerHTML = "";
+  if (!r.items.length)
+    box.innerHTML = '<div class="hint" style="margin-bottom:8px">אין מטלות קבועות – הוסף למטה</div>';
+
+  r.items.forEach(f=>{
     const div = document.createElement("div");
     div.className = "fixed-item";
     div.innerHTML = `
-      <div class="title">${f.icon} ${f.name}</div>
-      <div class="dur">${f.minutes} דקות</div>
+      <div class="head">
+        <div>
+          <div class="title">${esc(f.icon)} ${esc(f.name)}</div>
+          <div class="dur">${f.minutes} דקות</div>
+        </div>
+        <div>
+          <button class="icon-btn b-edit" title="עריכה">✏️</button>
+          <button class="icon-btn b-del" title="מחיקה">🗑️</button>
+        </div>
+      </div>
       <div class="row">
         מיקום:
-        <input type="number" min="1" placeholder="סוף" id="fixedPos${i}">
-        <button id="fixedBtn${i}">➕ הוסף</button>
+        <input type="number" min="1" placeholder="סוף" class="f-pos">
+        <button class="b-add">➕ הוסף</button>
+      </div>
+      <div class="edit-row">
+        <input class="f-icon" type="text" value="${esc(f.icon)}">
+        <input class="f-name" type="text" value="${esc(f.name)}">
+        <input class="f-min" type="number" min="1" value="${f.minutes}" style="width:50px"> דק'
+        <button class="b-save">שמור</button>
+        <button class="b-cancel">ביטול</button>
       </div>`;
     box.appendChild(div);
 
-    div.querySelector(`#fixedBtn${i}`).onclick = async ()=>{
-      const inp = $(`#fixedPos${i}`);
-      const raw = inp.value.trim();
+    // הוספה לרשימת המשימות במיקום שנבחר
+    div.querySelector(".b-add").onclick = async ()=>{
+      const raw = div.querySelector(".f-pos").value.trim();
       const pos = raw === "" ? tasks.length + 1 : (parseInt(raw) || tasks.length + 1);
       await api("/add","POST",{name:f.name,hours:0,minutes:f.minutes,seconds:0,insert_position:pos});
-      inp.value = "";
+      div.querySelector(".f-pos").value = "";
       await syncState(true);
     };
+
+    div.querySelector(".b-edit").onclick = ()=> div.classList.add("editing");
+    div.querySelector(".b-cancel").onclick = ()=> div.classList.remove("editing");
+
+    div.querySelector(".b-save").onclick = async ()=>{
+      const name = div.querySelector(".f-name").value.trim();
+      const minutes = parseInt(div.querySelector(".f-min").value) || 0;
+      if (!name || minutes < 1) return alert("צריך שם וזמן של לפחות דקה");
+      await api(`/fixed/update/${f.id}`,"POST",{name, minutes, icon:div.querySelector(".f-icon").value});
+      await loadFixed();
+    };
+
+    div.querySelector(".b-del").onclick = async ()=>{
+      if (!confirm(`למחוק את המטלה הקבועה "${f.name}"?`)) return;
+      await api(`/fixed/delete/${f.id}`,"POST");
+      await loadFixed();
+    };
+
+    div.querySelectorAll("input").forEach(inp=>{
+      inp.addEventListener("focusin", ()=> isTyping = true);
+      inp.addEventListener("focusout", ()=> { isTyping = false; });
+    });
   });
-})();
+}
+
+$("#fnAdd").onclick = async ()=>{
+  const name = $("#fnName").value.trim();
+  const minutes = parseInt($("#fnMin").value) || 0;
+  if (!name || minutes < 1) return alert("צריך שם וזמן של לפחות דקה");
+  await api("/fixed/add","POST",{name, minutes, icon:$("#fnIcon").value});
+  $("#fnName").value = ""; $("#fnMin").value = ""; $("#fnIcon").value = "";
+  await loadFixed();
+};
+
+loadFixed();
 
 // 🆕 זמן ספייר
 let spare = { budget:0, used:0, active:false, startMs:null };
