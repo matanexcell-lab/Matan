@@ -51,6 +51,8 @@
     .fixed-item .dur { color:#555; font-size:13px; }
     .fixed-item .row { display:flex; gap:6px; align-items:center; margin-top:6px; }
     .fixed-item input { width:60px; }
+    .spare-row { background:#fff7e6; }
+    .spare-row.active { background:#ffe9c2; font-weight:bold; }
     .side .hint { font-size:12px; color:#666; text-align:center; }
     .fixed-item .head { display:flex; justify-content:space-between; align-items:flex-start; gap:4px; }
     .icon-btn { background:none; border:none; padding:0 3px; font-size:15px; }
@@ -191,7 +193,6 @@ const $ = s => document.querySelector(s);
 let tasks = [];
 let syncing = false;
 let lastServerSync = 0;
-let frozenLayout = null;
 let showSimulation = true;
 let blockSync = false;
 let isTyping = false;
@@ -276,42 +277,44 @@ function updateEndInfo(){
   }
 }
 
-function computeTimesOnce(){
-  const nowMsV = Date.now();
+// 🆕 מחשב מחדש בכל רענון (לא "מוקפא"), כך שהטבלה תמיד תואמת לשעת הסיום הצפויה.
+// סדר: המשימה שרצה → שאר המשימות הפתוחות לפי הסדר → הספייר שנשאר.
+// משימות שהסתיימו (done) מקבלות "-".
+const SPARE_ROW_ID = "spare";
+function computeLayout(){
+  const base0 = nowMs();
+  const ACTIVE = ["running","paused","pending"];
+  const layout = [];
   const r = tasks.findIndex(t => t.status === "running");
-  let layout = [];
+  const sp = spareCalc();
+  let base = base0;
 
-  if (r === -1){
-    let base = nowMsV;
-    for (const t of tasks){
-      const dur = t.remaining * 1000;
-      layout.push({id:t.id, start:base, end:base+dur});
-      base += dur;
-    }
-  } else {
-    const run = tasks[r];
-    const elapsed = run.duration - run.remaining;
-    const startRun = nowMsV - elapsed * 1000;
-    const endRun   = startRun + run.duration * 1000;
-
-    let end = startRun;
-    for (let i = r-1; i >= 0; i--){
-      const dur = tasks[i].remaining * 1000;
-      layout.unshift({id:tasks[i].id, start:end-dur, end:end});
-      end -= dur;
-    }
-
-    layout.push({id:run.id, start:startRun, end:endRun});
-
-    let base = endRun;
-    for (let i = r+1; i < tasks.length; i++){
-      const dur = tasks[i].remaining * 1000;
-      layout.push({id:tasks[i].id, start:base, end:base+dur});
-      base += dur;
-    }
+  // ספייר פעיל עכשיו → הוא קודם (הוא מה שקורה ברגע זה)
+  if (spare.active && sp.left > 0){
+    layout.push({id:SPARE_ROW_ID, start:base, end:base + sp.left*1000});
+    base += sp.left*1000;
   }
 
-  frozenLayout = layout;
+  if (r !== -1){
+    const run = tasks[r];
+    const end = base + run.remaining*1000;
+    layout.push({id:run.id, start:end - run.duration*1000, end});
+    base = end;
+  }
+  // קודם המשימות שאחרי המשימה הרצה, ואז אלה שלפניה ועוד לא בוצעו
+  // אין משימה רצה → המשימה שהושהתה ממשיכה ראשונה
+  const order = r === -1
+    ? [...tasks.filter(t => t.status === "paused"), ...tasks.filter(t => t.status !== "paused")]
+    : [...tasks.slice(r+1), ...tasks.slice(0, r)];
+  for (const t of order){
+    if (!ACTIVE.includes(t.status) || t.status === "running") continue;
+    layout.push({id:t.id, start:base, end:base + t.remaining*1000});
+    base += t.remaining*1000;
+  }
+
+  if (!spare.active && sp.left > 0)
+    layout.push({id:SPARE_ROW_ID, start:base, end:base + sp.left*1000});
+  return layout;
 }
 
 function computeSimulationLayout(){
@@ -376,9 +379,6 @@ async function syncState(force=false){
     ss.last_ok    ? "✅ " + ss.last_ok :
     ss.enabled    ? "מחובר, ממתין לשעה עגולה" : "מתעדכן כל שעה עגולה";
 
-  if (!tasks.some(t => t.status === "running"))
-    frozenLayout = null;
-
   renderTasks();
 }
 
@@ -388,7 +388,7 @@ function renderTasks(){
   const tb = $("#tbody");
   tb.innerHTML = "";
 
-  if (!frozenLayout) computeTimesOnce();
+  const layoutNow = computeLayout();
   const simLayout = showSimulation ? computeSimulationLayout() : [];
 
   tasks.forEach((t,i)=>{
@@ -396,7 +396,7 @@ function renderTasks(){
     tr.id = "row-"+t.id;
     tr.className = t.status;
 
-    const lay = frozenLayout.find(x=>x.id===t.id);
+    const lay = layoutNow.find(x=>x.id===t.id);
     const startStr = lay ? tzFmt.format(new Date(lay.start)) : "-";
     const endStr   = lay ? tzFmt.format(new Date(lay.end))   : "-";
 
@@ -468,6 +468,22 @@ function renderTasks(){
       await syncState(true);
     };
   });
+
+  // 🆕 שורת הספייר – כדי שהשעה האחרונה בטבלה תהיה שעת הסיום הצפויה
+  const spLay = layoutNow.find(x=>x.id===SPARE_ROW_ID);
+  if (spLay){
+    const trS = document.createElement("tr");
+    trS.className = "spare-row" + (spare.active ? " active" : "");
+    trS.innerHTML = `
+      <td>⏳</td><td></td>
+      <td><b>זמן ספייר</b></td>
+      <td>${fmt(spareCalc().left)}</td>
+      <td>${tzFmt.format(new Date(spLay.start))}</td>
+      <td>${tzFmt.format(new Date(spLay.end))}</td>
+      <td>${spare.active ? "פעיל" : "שמור"}</td>
+      <td colspan="4" class="muted">הספייר שנשאר – נכלל בשעת הסיום הצפויה</td>`;
+    if (spare.active) tb.prepend(trS); else tb.appendChild(trS);
+  }
 
   $("#simStartTime").value = simUserValue;
 }
@@ -614,10 +630,6 @@ async function loadFixed(){
       await loadFixed();
     };
 
-    div.querySelectorAll("input").forEach(inp=>{
-      inp.addEventListener("focusin", ()=> isTyping = true);
-      inp.addEventListener("focusout", ()=> { isTyping = false; });
-    });
   });
 }
 
