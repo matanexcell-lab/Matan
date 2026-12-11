@@ -219,8 +219,30 @@ def clear_plan(s):
     set_meta_dt(s, "last_done_at", None)
 
 
+def counted_tasks(tasks):
+    """
+    🆕 המשימות שנספרות לשעת הסיום: רק המסומנות ב"עבודה".
+    אם אף משימה לא מסומנת – כולן נספרות.
+    """
+    marked = [t for t in tasks if t.is_work]
+    return marked if marked else tasks
+
+
 def total_active_remaining(tasks, now_ts):
-    return sum(t.live_remaining(now_ts) for t in tasks if t.status in ACTIVE)
+    return sum(t.live_remaining(now_ts) for t in counted_tasks(tasks) if t.status in ACTIVE)
+
+
+def counted_total(s, now_ts):
+    s.flush()
+    return total_active_remaining(s.query(Task).all(), now_ts)
+
+
+def shift_planned(s, before, now_ts):
+    """שינוי תכנון (הוספה/מחיקה/סימון/עריכה) מזיז את היעד – לא נחשב חריגה"""
+    planned = get_meta_dt(s, "planned_end")
+    if planned:
+        after = counted_total(s, now_ts)
+        set_meta_dt(s, "planned_end", planned + timedelta(seconds=after - before))
 
 
 # ====================================================
@@ -315,7 +337,15 @@ def state():
             projected = get_meta_dt(s, "last_done_at")
             projected_live = False
 
+        # 🆕 התקדמות: כמה זמן כבר בוצע מתוך המשימות הנספרות
+        prog_tasks = counted_tasks(tasks)
+        progress_total = sum(int(t.duration or 0) for t in prog_tasks)
+        progress_done = sum(max(0, int(t.duration or 0) - t.live_remaining(now_ts)) for t in prog_tasks)
+
         spare = {
+            "progress_total_seconds": progress_total,
+            "progress_done_seconds": progress_done,
+            "counted_only_marked": any(t.is_work for t in tasks),
             "spare_budget_seconds": get_meta_int(s, "spare_budget"),
             "spare_used_seconds": get_meta_int(s, "spare_used"),
             "spare_active": spare_start is not None,
@@ -400,6 +430,8 @@ def add():
 
     insert_pos = data.get("insert_position", None)
     with session_scope() as s:
+        now_ts = now()
+        before = counted_total(s, now_ts)
         tasks = s.query(Task).order_by(Task.position.asc(), Task.id.asc()).all()
 
         if insert_pos is None:
@@ -420,10 +452,8 @@ def add():
             s.add(Task(name=name, duration=dur, remaining=dur,
                        status="pending", position=idx_new))
 
-        # 🆕 משימה חדשה = תכנון חדש, לא חריגה → דוחה את היעד
-        planned = get_meta_dt(s, "planned_end")
-        if planned:
-            set_meta_dt(s, "planned_end", planned + timedelta(seconds=dur))
+        # משימה חדשה = תכנון חדש, לא חריגה → מזיז את היעד (רק אם היא נספרת)
+        shift_planned(s, before, now_ts)
     return jsonify({"ok": True})
 
 
@@ -617,7 +647,11 @@ def workflag(tid):
     with session_scope() as s:
         t = s.get(Task, tid)
         if t:
+            now_ts = now()
+            before = counted_total(s, now_ts)
             t.is_work = val
+            # סימון/ביטול סימון משנה מה נספר → מזיז את היעד בהתאם
+            shift_planned(s, before, now_ts)
     return jsonify({"ok": True})
 
 
@@ -693,14 +727,13 @@ def delete_task(tid):
         if not t:
             return jsonify({"ok": False, "error": "not found"}), 404
 
-        # 🆕 מחיקת משימה שעוד לא בוצעה מקדימה את היעד (לא נחשב "הקדמה")
-        planned = get_meta_dt(s, "planned_end")
-        if planned and t.status in ACTIVE:
-            set_meta_dt(s, "planned_end", planned - timedelta(seconds=t.live_remaining()))
-
+        now_ts = now()
+        before = counted_total(s, now_ts)
         set_meta(s, f"ext_{t.id}", None)
         old_pos = t.position
         s.delete(t)
+        # מחיקת משימה שעוד לא בוצעה מקדימה את היעד (לא נחשב "הקדמה")
+        shift_planned(s, before, now_ts)
 
         others = (
             s.query(Task)
