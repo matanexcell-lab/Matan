@@ -180,7 +180,8 @@
   <thead>
     <tr>
       <th>#</th>
-      <th class="work-col">עבודה</th>
+      <th class="work-col" title="נספר לשעת הסיום ולזמן העבודה הכולל">⏱️ זמן</th>
+      <th class="work-col" title="נספר לאחוז הביצוע">📈 %</th>
       <th>שם</th>
       <th>נותר</th>
       <th>שעת התחלה</th>
@@ -372,7 +373,7 @@ async function syncState(force=false){
   $("#progPct").textContent = pct + "%";
   $("#progFill").style.width = pct + "%";
   $("#progDetail").textContent = pt
-    ? `(${fmt(pd)} מתוך ${fmt(pt)}${data.counted_only_marked ? " · רק משימות מסומנות" : ""})` : "";
+    ? `(${fmt(pd)} מתוך ${fmt(pt)}${data.counted_only_marked ? " · רק משימות מסומנות ב־%" : ""})` : "";
   $("#now").textContent = data.now;
 
   // 🆕
@@ -428,7 +429,8 @@ function renderTasks(){
 
     tr.innerHTML = `
       <td>${i+1}</td>
-      <td class="work-col"><input class="work-flag" type="checkbox" ${t.is_work?"checked":""}></td>
+      <td class="work-col"><input class="work-flag" type="checkbox" title="נספר לזמנים" ${t.is_work?"checked":""}></td>
+      <td class="work-col"><input class="pct-flag" type="checkbox" title="נספר לאחוזים" ${t.counts_pct?"checked":""}></td>
       <td><input class="edit-name" type="text" value="${t.name.replace(/"/g,'&quot;')}" ${t.status==="running"?"disabled":""}></td>
       <td><span class="remain">${fmt(t.remaining)}</span></td>
       <td>${startStr}</td>
@@ -475,7 +477,7 @@ function renderTasks(){
       const simTr = document.createElement("tr");
       simTr.className = "sim-row";
       simTr.innerHTML = `
-        <td colspan="11">
+        <td colspan="12">
           <span class="sim-label">סימולציה</span> –
           התחלה: <b>${sim ? tzFmt.format(new Date(sim.start)) : "-"}</b>,
           סיום: <b>${sim ? tzFmt.format(new Date(sim.end)) : "-"}</b>
@@ -489,6 +491,11 @@ function renderTasks(){
       inp.addEventListener("focusout", ()=> { isTyping = false; syncState(true); });
     });
 
+    tr.querySelector(".pct-flag").onchange = async e=>{
+      await api(`/pctflag/${t.id}`,"POST",{counts_pct:e.target.checked});
+      await syncState(true);
+    };
+
     tr.querySelector(".work-flag").onchange = async e=>{
       await api(`/workflag/${t.id}`,"POST",{is_work:e.target.checked});
       await syncState(true);
@@ -501,7 +508,7 @@ function renderTasks(){
     const trS = document.createElement("tr");
     trS.className = "spare-row" + (spare.active ? " active" : "");
     trS.innerHTML = `
-      <td>⏳</td><td></td>
+      <td>⏳</td><td></td><td></td>
       <td><b>זמן ספייר</b></td>
       <td>${fmt(spareCalc().left)}</td>
       <td>${tzFmt.format(new Date(spLay.start))}</td>
