@@ -85,7 +85,8 @@ class Task(Base):
     status = Column(String, nullable=False)          # pending/running/paused/done
     end_time = Column(DateTime(timezone=True))       # מתי תסתיים (כשב־running)
     position = Column(Integer, nullable=False, default=0)
-    is_work = Column(Boolean, nullable=False, default=False)
+    is_work = Column(Boolean, nullable=False, default=False)   # ✓ נספר לזמנים (שעת סיום)
+    counts_pct = Column(Boolean, nullable=False, default=False)  # 🆕 ✓ נספר לאחוז הביצוע
 
     def live_remaining(self, now_ts=None):
         if self.status == "running" and self.end_time:
@@ -105,6 +106,7 @@ class Task(Base):
             "end_time_str": aware(self.end_time).astimezone(TZ).strftime("%H:%M:%S") if self.end_time else "-",
             "position": self.position,
             "is_work": self.is_work,
+            "counts_pct": bool(self.counts_pct),
         }
 
 
@@ -130,6 +132,19 @@ class FixedTask(Base):
 
 
 Base.metadata.create_all(engine)
+
+
+def _migrate():
+    """🆕 מוסיף לטבלה הקיימת את העמודה counts_pct (פעם אחת). בהתחלה = כמו הסימון הקיים."""
+    from sqlalchemy import inspect, text
+    cols = [c["name"] for c in inspect(engine).get_columns("tasks")]
+    if "counts_pct" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE tasks ADD COLUMN counts_pct BOOLEAN NOT NULL DEFAULT FALSE"))
+            conn.execute(text("UPDATE tasks SET counts_pct = is_work"))
+
+
+_migrate()
 
 DEFAULT_FIXED = [("הפסקה", 15, "☕"), ("התארגנות", 15, "🧹"), ("אוכל", 35, "🍽️")]
 
@@ -337,15 +352,16 @@ def state():
             projected = get_meta_dt(s, "last_done_at")
             projected_live = False
 
-        # 🆕 התקדמות: כמה זמן כבר בוצע מתוך המשימות הנספרות
-        prog_tasks = counted_tasks(tasks)
+        # 🆕 התקדמות: כמה זמן כבר בוצע מתוך המשימות המסומנות ב־✓ אחוזים
+        # (אם אף משימה לא מסומנת לאחוזים – כולן נספרות)
+        prog_tasks = [t for t in tasks if t.counts_pct] or tasks
         progress_total = sum(int(t.duration or 0) for t in prog_tasks)
         progress_done = sum(max(0, int(t.duration or 0) - t.live_remaining(now_ts)) for t in prog_tasks)
 
         spare = {
             "progress_total_seconds": progress_total,
             "progress_done_seconds": progress_done,
-            "counted_only_marked": any(t.is_work for t in tasks),
+            "counted_only_marked": any(t.counts_pct for t in tasks),
             "spare_budget_seconds": get_meta_int(s, "spare_budget"),
             "spare_used_seconds": get_meta_int(s, "spare_used"),
             "spare_active": spare_start is not None,
@@ -655,6 +671,17 @@ def workflag(tid):
     return jsonify({"ok": True})
 
 
+# 🆕 ✓ אחוזים – משפיע רק על אחוז הביצוע, לא על שעת הסיום
+@app.route("/pctflag/<int:tid>", methods=["POST"])
+def pctflag(tid):
+    data = request.json or {}
+    with session_scope() as s:
+        t = s.get(Task, tid)
+        if t:
+            t.counts_pct = bool(data.get("counts_pct", False))
+    return jsonify({"ok": True})
+
+
 @app.route("/export")
 def export():
     with session_scope() as s:
@@ -686,7 +713,8 @@ def import_tasks():
                 remaining=duration,
                 status=status,
                 position=i,
-                is_work=bool(t.get("is_work", False))
+                is_work=bool(t.get("is_work", False)),
+                counts_pct=bool(t.get("counts_pct", t.get("is_work", False)))
             ))
     return jsonify({"ok": True})
 
