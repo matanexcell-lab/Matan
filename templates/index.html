@@ -57,6 +57,15 @@
     .progress-fill { height:100%; width:0; background:#2e9e4f; transition:width .6s ease; }
     .spare-row { background:#fff7e6; }
     .spare-row.active { background:#ffe9c2; font-weight:bold; }
+    .fixed-quick { background:#fff; border:1px solid #d3e4f5; border-radius:8px; padding:8px; margin-bottom:8px; }
+    #fixedSelect { width:100%; padding:6px; font-size:14px; border-radius:6px; border:1px solid #bbb; background:#fff; }
+    .fixed-quick .row { display:flex; gap:6px; align-items:center; margin-top:6px; }
+    .fixed-quick #fixedPos { width:60px; }
+    .fixed-quick #fixedAddBtn { flex:1; }
+    .fixed-manage > summary { cursor:pointer; font-size:13px; color:#1565c0; padding:4px 2px; user-select:none; }
+    .fixed-manage[open] > summary { margin-bottom:6px; }
+    .fixed-manage .fixed-item { padding:5px 8px; margin-bottom:5px; }
+    .fixed-manage .fixed-item .title { font-weight:normal; font-size:14px; }
     .side .hint { font-size:12px; color:#666; text-align:center; }
     .fixed-item .head { display:flex; justify-content:space-between; align-items:flex-start; gap:4px; }
     .icon-btn { background:none; border:none; padding:0 3px; font-size:15px; }
@@ -125,6 +134,17 @@
   </div>
 
   <h3>📌 מטלות קבועות</h3>
+  <div class="fixed-quick">
+    <select id="fixedSelect"></select>
+    <div class="row">
+      מיקום:
+      <input id="fixedPos" type="number" min="1" placeholder="סוף" title="ריק = בסוף הרשימה">
+      <button id="fixedAddBtn">➕ הוסף</button>
+    </div>
+  </div>
+
+  <details class="fixed-manage" id="fixedManage">
+  <summary>⚙️ ניהול מטלות קבועות</summary>
   <div id="fixedList"></div>
   <div class="fixed-new">
     <b>➕ מטלה קבועה חדשה</b>
@@ -137,7 +157,7 @@
       <button id="fnAdd">שמור</button>
     </div>
   </div>
-  <div class="hint">מיקום ריק = בסוף הרשימה</div>
+  </details>
 </aside>
 
 <div class="main">
@@ -601,13 +621,26 @@ document.querySelectorAll(".preset").forEach(btn=>{
 // הרשימה נשמרת בשרת: אפשר להוסיף, לערוך ולמחוק
 const esc = t => String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;");
 
+let fixedItems = [];
+
 async function loadFixed(){
   const r = await api("/fixed");
   if (!r || !r.ok) return;
+  fixedItems = r.items;
+
+  // 🆕 התפריט הנפתח (שומר את הבחירה הקודמת)
+  const sel = $("#fixedSelect");
+  const prev = sel.value;
+  sel.innerHTML = r.items.length
+    ? r.items.map(f=>`<option value="${f.id}">${esc(f.icon)} ${esc(f.name)} (${f.minutes} דק')</option>`).join("")
+    : '<option value="">אין מטלות קבועות</option>';
+  if (r.items.some(f => String(f.id) === prev)) sel.value = prev;
+  $("#fixedAddBtn").disabled = !r.items.length;
+
   const box = $("#fixedList");
   box.innerHTML = "";
   if (!r.items.length)
-    box.innerHTML = '<div class="hint" style="margin-bottom:8px">אין מטלות קבועות – הוסף למטה</div>';
+    box.innerHTML = '<div class="hint" style="margin-bottom:8px">אין מטלות קבועות – הוסף כאן למטה</div>';
 
   r.items.forEach(f=>{
     const div = document.createElement("div");
@@ -615,18 +648,12 @@ async function loadFixed(){
     div.innerHTML = `
       <div class="head">
         <div>
-          <div class="title">${esc(f.icon)} ${esc(f.name)}</div>
-          <div class="dur">${f.minutes} דקות</div>
+          <div class="title">${esc(f.icon)} ${esc(f.name)} <span class="dur">· ${f.minutes} דק'</span></div>
         </div>
         <div>
           <button class="icon-btn b-edit" title="עריכה">✏️</button>
           <button class="icon-btn b-del" title="מחיקה">🗑️</button>
         </div>
-      </div>
-      <div class="row">
-        מיקום:
-        <input type="number" min="1" placeholder="סוף" class="f-pos">
-        <button class="b-add">➕ הוסף</button>
       </div>
       <div class="edit-row">
         <input class="f-icon" type="text" value="${esc(f.icon)}">
@@ -636,15 +663,6 @@ async function loadFixed(){
         <button class="b-cancel">ביטול</button>
       </div>`;
     box.appendChild(div);
-
-    // הוספה לרשימת המשימות במיקום שנבחר
-    div.querySelector(".b-add").onclick = async ()=>{
-      const raw = div.querySelector(".f-pos").value.trim();
-      const pos = raw === "" ? tasks.length + 1 : (parseInt(raw) || tasks.length + 1);
-      await api("/add","POST",{name:f.name,hours:0,minutes:f.minutes,seconds:0,insert_position:pos});
-      div.querySelector(".f-pos").value = "";
-      await syncState(true);
-    };
 
     div.querySelector(".b-edit").onclick = ()=> div.classList.add("editing");
     div.querySelector(".b-cancel").onclick = ()=> div.classList.remove("editing");
@@ -665,6 +683,17 @@ async function loadFixed(){
 
   });
 }
+
+// 🆕 הוספה מהתפריט לרשימת המשימות במיקום שנבחר (ריק = בסוף)
+$("#fixedAddBtn").onclick = async ()=>{
+  const f = fixedItems.find(x => String(x.id) === $("#fixedSelect").value);
+  if (!f) return;
+  const raw = $("#fixedPos").value.trim();
+  const pos = raw === "" ? tasks.length + 1 : (parseInt(raw) || tasks.length + 1);
+  await api("/add","POST",{name:f.name,hours:0,minutes:f.minutes,seconds:0,insert_position:pos});
+  $("#fixedPos").value = "";
+  await syncState(true);
+};
 
 $("#fnAdd").onclick = async ()=>{
   const name = $("#fnName").value.trim();
